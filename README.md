@@ -195,6 +195,6 @@ WHERE d.name = 'master';
 | Component | Version |
 |---|---|
 | OS | Windows 11 Pro |
-| SQL Server | 2025 (`DESKTOP-NJQ8413\SQL2025`) |
+| SQL Server | 2025 (`localhost`) |
 | DuckDB ODBC | v1.4.4 (`duckdb/duckdb-odbc`) |
 | ODBC Driver for SQL Server | 18 |
