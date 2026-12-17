@@ -1,6 +1,11 @@
 # Unit tests. These touch no registry keys, services or SQL Server, and need no elevation.
 # Run with:  Invoke-Pester -Path tests
 
+BeforeDiscovery {
+    # -Skip and -ForEach expressions below run during discovery, before BeforeAll.
+    Import-Module (Join-Path $PSScriptRoot '..\MssqlDuckDb\MssqlDuckDb.psd1') -Force
+}
+
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\MssqlDuckDb\MssqlDuckDb.psd1') -Force
 }
