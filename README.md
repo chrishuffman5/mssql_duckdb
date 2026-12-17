@@ -1,6 +1,39 @@
-# DuckDB ODBC Linked Server for SQL Server
+# MssqlDuckDb: DuckDB alongside SQL Server
 
-Installs and manages DuckDB as a SQL Server linked server through the DuckDB ODBC driver, so T-SQL can join local SQL Server tables with remote Parquet files over HTTP/HTTPS or AWS S3 in a single statement.
+**Query Parquet files in S3 straight from T-SQL, and keep point-in-time copies of your SQL Server data as small, readable Parquet files instead of duplicate databases and ad hoc full backups.**
+
+SQL Server is where the business data lives, but it is an expensive place to keep history and a poor tool for reading files in a data lake. `MssqlDuckDb` is a PowerShell module that puts DuckDB next to SQL Server to close both gaps. It installs on the same host as an enterprise SQL Server deployment (a VM, EC2, an image build), every function is safe to re-run, and it works with no internet access.
+
+**What it gives you**
+
+- **Parquet and S3 from T-SQL.** DuckDB becomes a linked server, so one `OPENQUERY` statement can join local tables with Parquet files over HTTPS or in S3. No ETL, no staging tables, no copying the data in first.
+- **SQL Server as the secure front door to S3.** Applications already know how to connect to SQL Server with Windows or SQL authentication over encrypted TLS. Point them at an instance with this module and they reach Parquet in S3 through the same connection, with no AWS keys handed out. The free SQL Server 2025 Express edition is enough, because the data stays in S3. On EC2, an IAM instance profile decides which buckets the instance can read, and whether it can write exports.
+- **Data snapshots instead of duplicate databases.** Export one table or a whole database, as it was at one instant, to zstd-compressed Parquet on disk, a file share or S3. SQL Server cannot back up a single table; this can.
+- **Snapshots you can read where they sit.** No restore. Query last quarter's copy in S3 from DuckDB, Spark, pandas, Power BI, or from SQL Server itself.
+- **Smaller than a compressed backup.** 29% to 69% smaller than the best compressed SQL Server backup in [our benchmark](docs/benchmark-backup-vs-parquet.md), because indexes are rebuilt from a few lines of saved T-SQL instead of being stored page for page.
+- **Built for large tables.** Big tables are read as parallel key ranges: 11.7 million rows in 8 seconds.
+- **Alongside your backups, not instead of them.** Keep your standard backup strategy for disaster recovery. Use snapshots for the other job: remembering what the data looked like at month end, before a migration, or for an audit, without going through a tightly controlled backup platform.
+- **Enterprise-ready install.** A pinned and hash-verified driver, an offline bundle, least-privilege folder permissions for the SQL Server service account, a restricted linked server, and a health check, driven by hand or from SSM, Ansible, DSC or CI.
+
+```powershell
+Import-Module .\MssqlDuckDb\MssqlDuckDb.psd1
+
+# 1. Make DuckDB a linked server (run elevated)
+Install-DuckDbLinkedServer -TrustServerCertificate
+
+# 2. Take a point-in-time snapshot of a database to S3
+Install-DuckDbExtension -Name odbc_scanner
+Export-DuckDbSqlDatabase -Database Sales -Destination s3://corp-snapshots/sql -TrustServerCertificate
+```
+
+```sql
+-- 3. Read Parquet from T-SQL: a data lake file, or a snapshot you took earlier
+SELECT * FROM OPENQUERY(DUCKDB, 'SELECT * FROM read_parquet(''s3://corp-snapshots/sql/Sales/20261217T044223Z/dbo.Orders.parquet'')');
+```
+
+**Where to go next:** [Quick start](#quick-start) to install · [Querying](#querying) for the linked server · [Data snapshots](#data-snapshots-exporting-tables-to-parquet) for exports and the reasoning behind them · [Function reference](#function-reference) for every command.
+
+## How the linked server works
 
 ```
 SQL Server (OPENQUERY)
@@ -10,7 +43,7 @@ SQL Server (OPENQUERY)
                             └─► Parquet files (HTTPS / S3)
 ```
 
-Everything is packaged as a PowerShell module, `MssqlDuckDb`. Each function is safe to re-run, takes its paths and names as parameters, and returns objects, so it can be driven from SSM, Ansible, DSC or an image build as well as by hand.
+DuckDB runs inside the SQL Server process through the ODBC driver, and reads remote files with its `httpfs` extension. Exports work the other way round and do not use the linked server: DuckDB runs in the PowerShell session and reads SQL Server with an ordinary `SELECT`.
 
 ## Requirements
 
@@ -97,6 +130,11 @@ On a failover cluster or availability group, run the install on every node.
 | **S3 secrets** | |
 | [`New-DuckDbS3Secret`](#new-duckdbs3secret) | Creates or replaces a persistent DuckDB S3 secret that the SQL Server service can use. |
 | [`Remove-DuckDbSecret`](#remove-duckdbsecret) | Deletes a persistent DuckDB secret from the secrets folder. |
+| **Data snapshots (export to Parquet)** | |
+| [`Export-DuckDbSqlDatabase`](#export-duckdbsqldatabase) | Exports every table in a SQL Server database to zstd-compressed Parquet files, as a readable point-in-time copy of the data. |
+| [`Export-DuckDbSqlTable`](#export-duckdbsqltable) | Exports one SQL Server table, or the result of a query, to a zstd-compressed Parquet file. |
+| [`Get-DuckDbExport`](#get-duckdbexport) | Reads the manifest of an export made by Export-DuckDbSqlDatabase. |
+| [`Test-DuckDbExport`](#test-duckdbexport) | Verifies that every Parquet file of an export is readable and holds the rows the manifest says. |
 
 Each name links to its section in the [Function reference](#function-reference).
 
@@ -171,6 +209,105 @@ Test-DuckDbLinkedServer -TrustServerCertificate -ParquetUri 's3://reports-bucket
 ```
 
 DuckDB validates the credential chain when the secret is created, so the instance-role form fails on a host that has no AWS credentials available.
+
+### SQL Server as the access layer for S3
+
+Data in S3 is normally reached with AWS credentials, which most business applications, reporting tools and users do not have and should not be given. Almost all of them can already connect to SQL Server. With DuckDB as a linked server, a SQL Server instance becomes the way in:
+
+```
+Application or user ── TLS, Windows or SQL authentication ──► SQL Server ──► DuckDB ── IAM instance profile ──► S3
+```
+
+- **Authentication and encryption are SQL Server's.** Clients sign in with Windows authentication or a SQL login over an encrypted TDS connection, exactly as they do for any database. Nothing on the client knows about AWS.
+- **The free edition is enough.** SQL Server 2025 Express can do this job. Its 50 GB database limit does not apply to data that stays in S3 and is only read through the linked server. Its other limits (CPU and memory caps for the engine) still apply to SQL Server's own work.
+- **IAM decides what the instance can touch.** On EC2, attach an instance profile and create the secret with `New-DuckDbS3Secret -Region <region>`; no keys are stored. Grant `s3:GetObject` and `s3:ListBucket` on the buckets or prefixes you want readable. Add `s3:PutObject` only where you want exports written. The instance can never reach more than that policy allows.
+- **SQL Server decides who can use it.** `New-DuckDbLinkedServer -AllowedLogin` limits the linked server to named logins.
+
+Read this before relying on it:
+
+- **A login allowed to use the linked server can read everything the instance profile allows**, and can run any DuckDB SQL as the service account (see [Security](#security)). Access is all or nothing per login. To give different people different slices of S3, the usual SQL Server approach is to deny them the linked server and expose views or stored procedures that run as a login that has it. That pattern is not provided or tested by this module.
+- **Amazon RDS for SQL Server is not supported.** The module installs an ODBC driver and changes registry and provider settings on the host, which standard RDS does not allow. Use EC2 or another VM.
+- **The instance-profile path has not been tested by this project.** The development machine has no AWS credentials. Static-key secrets were tested through the linked server; reading and writing real S3 buckets was not.
+
+## Data snapshots: exporting tables to Parquet
+
+### The problem this solves
+
+Businesses constantly need to keep how their data looked at a moment in time: month end, year end, before a migration, before a risky release, for an audit. SQL Server offers two ways to do that, and both are heavier than the need:
+
+- **Keep a duplicate database.** A full copy, with every index, sitting on expensive database storage, to answer an occasional question about the past. Many estates carry dozens of these.
+- **Take an ad hoc full backup.** It always contains the whole database, even when one table matters. It cannot be read without restoring it somewhere. And in most enterprises it has to go through a tightly controlled backup platform that was built for disaster recovery, not for a team that wants a copy of last quarter's numbers.
+
+The export functions are a third option: a **data snapshot**. Each run writes tables as they were at one instant into zstd-compressed Parquet files on disk, a file share or S3.
+
+- **One table or the whole database.** SQL Server cannot back up a single table. This can.
+- **Readable where it sits.** No restore. Query a snapshot in S3 directly from DuckDB, Spark, pandas, Power BI, or from SQL Server through the linked server.
+- **Small.** Smaller than a compressed SQL Server backup of the same data in the benchmark below, and a small fraction of a duplicate database.
+- **Consistent.** A database export reads every table from one SQL Server database snapshot, so all tables agree with each other.
+- **Outside the backup platform.** It is an ordinary `SELECT` by a login with read access, writing files where you choose.
+
+### What it is not
+
+**Keep your standard backup strategy.** A data snapshot does not replace it and is not meant to. It holds the data, and the T-SQL to recreate tables, keys and indexes. It does not hold views, procedures, functions, permissions or the transaction log, and it cannot recover a database to a moment between two snapshots. Disaster recovery stays with `BACKUP DATABASE` and your backup platform; this takes over the job of remembering what the data was.
+
+**Indexes are not copied, on purpose.** What matters in a snapshot is that the data is exact for its moment. Indexes are derived from the data and can be rebuilt with a few statements, so storing them page for page, as a backup does, is wasted space. Each database export includes `_metadata.parquet` with the T-SQL to recreate every table and its primary key, indexes and foreign keys, in the order to run it. Rules are left out as well (defaults, check constraints, computed-column expressions): a computed column is stored as its values. People reporting on a snapshot rarely need an index at all, because Parquet is columnar and a query reads only the columns it uses.
+
+### Using it
+
+```powershell
+Install-DuckDbExtension -Name odbc_scanner          # once
+
+# Every table, as of one instant
+$export = Export-DuckDbSqlDatabase -Database AdventureWorks2022 -Destination s3://corp-snapshots/sql -TrustServerCertificate
+Test-DuckDbExport -Path $export.Path | Group-Object Status -NoElement
+
+# One table
+Export-DuckDbSqlTable -Database AdventureWorks2022 -Schema Sales -Table SalesOrderDetail `
+    -Destination D:\snapshots\SalesOrderDetail-2026-12.parquet -TrustServerCertificate
+
+# One large table, read as eight parallel ranges
+Export-DuckDbSqlTable -Database AdventureWorksDW2016_EXT -Table FactResellerSalesXL_PageCompressed `
+    -Destination D:\snapshots\FactResellerSales-2026-12 -Parallel 8 -TrustServerCertificate
+```
+
+A database export is one folder per run:
+
+```
+<Destination>/<Database>/<Label>/
+    _manifest.json                  when it was taken, and rows, size and column types of every table
+    _metadata.parquet               T-SQL to recreate tables, keys and indexes
+    Sales.SalesOrderHeader.parquet  one file per table
+    dbo.FactSales/part-000.parquet  a large table read in parallel is a folder of part files
+```
+
+`<Label>` defaults to the UTC start time, so repeated runs build up a history of dated snapshots side by side.
+
+Read a snapshot from anything that reads Parquet, including SQL Server itself:
+
+```sql
+SELECT * FROM OPENQUERY(DUCKDB, '
+    SELECT * FROM read_parquet(''D:/exports/AdventureWorks2022/20261217T044223Z/Person.Person.parquet'')
+');
+```
+
+The work runs in the PowerShell process, not inside SQL Server and not through the linked server. SQL Server only sees `SELECT` statements.
+
+### Size and speed
+
+Measured on SQL Server 2025 with the two largest AdventureWorks samples; details and method are in [`docs/benchmark-backup-vs-parquet.md`](docs/benchmark-backup-vs-parquet.md).
+
+| | Snapshot (zstd 1) | Best compressed backup | Uncompressed backup |
+|---|---|---|---|
+| AdventureWorksDW2016_EXT, whole database, 24.4M rows | 627 MB in 27 s | 884 MB in 2 s | 1,459 MB in 2 s |
+| Its largest table alone, 11.7M rows | 266 MB in 8 s | not possible | not possible |
+| AdventureWorks2022, whole database, 761K rows | 14 MB in 4 s | 46 MB in 0.1 s | 198 MB in 0.2 s |
+
+- **Smaller.** 29% smaller than the best compressed backup for the warehouse, whose data was already page-compressed or columnstore, and 69% smaller for the row-store database.
+- **One table costs one table.** Keeping the largest table takes 266 MB. Keeping it with a backup takes the whole 884 MB.
+- **Slower than a backup.** A backup copies pages; a snapshot reads and re-encodes every row. On this machine a full backup of a 1.5 GB database takes about 2 seconds and a snapshot takes 27. Do not choose this for speed.
+- **Parallel reads matter.** DuckDB reads one SQL Server query on one thread, which made reading the bottleneck. Tables of a million rows or more are therefore split into key ranges and read on up to 8 connections at once: the largest table went from 55 seconds to 8, and the whole warehouse from 114 to 27. Use `-Parallel` to raise or lower that; each range is one more query running on SQL Server.
+
+**Column types.** Most types keep a native Parquet type. `hierarchyid`, `geography`, `geometry`, `xml`, `sql_variant` and CLR types are written as readable text; `time(7)` keeps microseconds and `datetimeoffset` keeps the instant but not the original offset. See [`Export-DuckDbSqlTable`](#export-duckdbsqltable).
 
 ## Hosts without internet access
 
@@ -1570,6 +1707,333 @@ Delete every persistent secret the DSN can see.
 
 ```powershell
 Invoke-DuckDbQuery -DsnName DuckDB -Query 'SELECT name FROM duckdb_secrets() WHERE persistent' | ForEach-Object { Remove-DuckDbSecret -Name $_.name }
+```
+
+---
+
+### `Export-DuckDbSqlDatabase`
+
+Exports every table in a SQL Server database to zstd-compressed Parquet files, as a readable point-in-time copy of the data.
+
+Writes one Parquet file per table, plus a manifest, to
+
+    &lt;Destination&gt;/&lt;Database&gt;/&lt;Label&gt;/&lt;schema&gt;.&lt;table&gt;.parquet
+    &lt;Destination&gt;/&lt;Database&gt;/&lt;Label&gt;/_manifest.json
+    &lt;Destination&gt;/&lt;Database&gt;/&lt;Label&gt;/_metadata.parquet
+
+The destination can be a local folder, a UNC share, or remote storage such as s3://.
+
+Point in time: by default a SQL Server database snapshot is created first, every table is
+read from the snapshot, and the snapshot is dropped at the end. All tables therefore show
+the database as it was at one instant, without blocking writers. Pass -NoSnapshot to read
+the live database instead, in which case tables are exported one after another and may not
+be consistent with each other. A database with a memory-optimized filegroup cannot have a
+snapshot and needs -NoSnapshot.
+
+What this is: a supplemental, dated copy of the data, for keeping how a database looked at
+month end, before a migration or at any other moment without keeping a duplicate database.
+The files are in an open columnar format that DuckDB, Spark, pandas, Power BI and SQL
+Server itself (through OPENQUERY) can query in place, usually without needing an index.
+It does not replace SQL Server backups: it holds no views, procedures, permissions or
+transaction log, and cannot recover to a moment between two exports.
+
+Large tables are read in parallel. DuckDB reads one SQL Server query on one thread, so a
+table with at least -ParallelMinimumRows rows is split into up to -Parallel key ranges,
+using the statistics of its clustered index or primary key, and each range is read on its
+own connection. Such a table is written as a folder of part files,
+&lt;schema&gt;.&lt;table&gt;/part-000.parquet and so on, which read_parquet reads together with
+&lt;schema&gt;.&lt;table&gt;/*.parquet; the manifest records that path. A table with no usable index,
+or whose leading key column is not an integer, string, date or uniqueidentifier, is read
+as one stream. Each range is one more query running on SQL Server, so lower -Parallel on a
+busy server.
+
+Indexes are deliberately not copied, because they can be rebuilt from the data. Instead
+_metadata.parquet holds the T-SQL to recreate each table and its primary key, unique
+constraints, indexes and foreign keys: one row per statement with schema_name, table_name,
+object_type, object_name, apply_order and definition. Run the statements in apply_order
+(tables, clustered indexes, other indexes, foreign keys) to rebuild the structure in SQL
+Server. The files record what the data was, not the rules that produced it, so defaults,
+check constraints, triggers and computed-column expressions are left out; a computed
+column is declared as an ordinary column of its result type. Alias types are written as
+their base type, and collations, XML and spatial indexes and partitioning are not
+included. It needs SQL Server 2017 or later; on older versions the export still succeeds
+with a warning.
+
+Column types are handled as described for Export-DuckDbSqlTable. The work happens in this
+PowerShell process; SQL Server only sees ordinary SELECT statements.
+
+Needs the odbc_scanner extension: Install-DuckDbExtension -Name odbc_scanner. A remote
+destination also needs httpfs (or azure for az://) and a secret; see New-DuckDbS3Secret.
+
+| Parameter | Description |
+|---|---|
+| `-Database` | Database to export. |
+| `-Destination` | Root folder or URL to export under, for example 'D:\exports', '\\fileserver\exports' or 's3://corp-backups/sql'. |
+| `-Label` | Name of the folder for this export, under &lt;Destination&gt;/&lt;Database&gt;. Default: the UTC start time, such as '20261217T044223Z'. |
+| `-Include` | Only export tables whose 'schema.table' name matches one of these wildcard patterns, for example 'Sales.*'. |
+| `-Exclude` | Skip tables whose 'schema.table' name matches one of these wildcard patterns, for example '*.AuditLog', 'staging.*'. |
+| `-NoSnapshot` | Read the live database instead of a database snapshot. Tables may then be inconsistent with each other. |
+| `-ContinueOnError` | Keep going when a table fails, and list the failures in the result and the manifest. Without it the export stops at the first failure. |
+| `-Parallel` | How many key ranges of a large table to read at once. Default 0, which means 8 or the number of logical processors if that is fewer. Use 1 to read every table as a single stream. |
+| `-ParallelMinimumRows` | Tables with fewer rows than this are always read as a single stream. Default 1,000,000. |
+| `-NoMetadata` | Do not write _metadata.parquet, the file of T-SQL statements that recreate the tables, keys and indexes. |
+| `-CompressionLevel` | zstd compression level, 1 to 22. Default 1, which is the fastest and already compresses well. |
+| `-RowGroupSize` | Rows per Parquet row group. Default: DuckDB's own default (122,880). |
+| `-SqlInstance` | SQL Server instance to connect to, written as you would for sqlcmd: 'localhost' (default), 'SQL01', 'SQL01\REPORTING' or 'tcp:sql01.corp,1433'. |
+| `-SqlCredential` | A SQL Server login to connect with (SQL authentication). Omit it to use Windows authentication as the current user. |
+| `-TrustServerCertificate` | Accept the server's TLS certificate without validating it. Needed when SQL Server uses its self-generated certificate, which is the default for a new instance. |
+| `-InstallPath` | DuckDB install folder; the extension and secrets folders default to subfolders of it. Default 'C:\duckdb'. |
+| `-ExtensionDirectory` | Where the DuckDB extensions are installed. Default '&lt;InstallPath&gt;\extensions'. |
+| `-SecretDirectory` | Where DuckDB looks for persistent secrets when the destination is remote. Default '&lt;InstallPath&gt;\secrets'. |
+| `-MemoryLimit` | DuckDB memory_limit for this export, for example '4GB'. Default: DuckDB's own default. |
+| `-Threads` | DuckDB thread count for this export. Default: DuckDB's own default. |
+| `-DriverName` | Name the DuckDB driver is registered under in ODBC. Default 'DuckDB Driver'. |
+
+**Returns:** An object with Database, Path, Label, Consistency, Tables, Rows, Bytes, Seconds, Failed, Details (one object per table) and Errors.
+
+**Notes:** Elevation is not needed. Creating the snapshot needs permission to create a database (sysadmin or dbcreator, and the service account must be able to write next to the data files); reading needs SELECT on every table. Tables are exported one at a time.
+
+Export every table to a local folder, from a database snapshot.
+
+```powershell
+Export-DuckDbSqlDatabase -Database AdventureWorks2022 -Destination D:\exports -TrustServerCertificate
+```
+
+```
+Database    : AdventureWorks2022
+Path        : D:/exports/AdventureWorks2022/20261217T044223Z
+Label       : 20261217T044223Z
+Consistency : database_snapshot
+Tables      : 71
+Rows        : 760837
+Bytes       : 14853770
+Seconds     : 4.9
+Failed      : 0
+```
+
+Export to S3 under s3://corp-backups/sql/Sales/nightly-2026-12-17/, using the secret stored with New-DuckDbS3Secret.
+
+```powershell
+Export-DuckDbSqlDatabase -Database Sales -Destination s3://corp-backups/sql -Label nightly-2026-12-17 -TrustServerCertificate
+```
+
+Export only the fact and dimension tables from the live database to a file share, and carry on past any table that fails.
+
+```powershell
+Export-DuckDbSqlDatabase -Database Sales -Destination \\fileserver\exports -Include 'dbo.Fact*', 'dbo.Dim*' -Exclude '*_Staging' -NoSnapshot -ContinueOnError
+```
+
+Print the T-SQL that recreates one table with its keys and indexes, in the order to run it.
+
+```powershell
+Invoke-DuckDbQuery "SELECT definition FROM read_parquet('D:/exports/AdventureWorks2022/20261217T044223Z/_metadata.parquet') WHERE schema_name = 'Sales' AND table_name = 'SalesOrderDetail' ORDER BY apply_order" | ForEach-Object definition
+```
+
+Read tables of five million rows or more as four parallel ranges, to limit the load on a busy server.
+
+```powershell
+Export-DuckDbSqlDatabase -Database Sales -Destination D:\exports -Parallel 4 -ParallelMinimumRows 5000000 -TrustServerCertificate
+```
+
+Show the five largest files of an export. Details has one entry per table.
+
+```powershell
+(Export-DuckDbSqlDatabase -Database AdventureWorks2022 -Destination D:\exports -TrustServerCertificate).Details | Sort-Object Bytes -Descending | Select-Object -First 5 Schema, Table, Rows, Bytes, Seconds
+```
+
+---
+
+### `Export-DuckDbSqlTable`
+
+Exports one SQL Server table, or the result of a query, to a zstd-compressed Parquet file.
+
+DuckDB reads the rows from SQL Server through its odbc_scanner extension and writes them
+straight to a Parquet file, which can be on a local disk, a UNC share, or remote storage
+such as s3://. Rows are streamed, so a table larger than memory can be exported.
+
+The work happens in this PowerShell process, not inside SQL Server: SQL Server only sees an
+ordinary SELECT. The linked server is not involved and does not need to exist.
+
+When -Table is used, every column is exported and column types that the reader cannot
+fetch are converted to readable text at the source:
+
+- hierarchyid          - text path such as /1/3/
+- geography, geometry  - EWKT text such as SRID=4326;POINT (-122.3 47.6)
+- xml, sql_variant     - text
+- other CLR types      - their ToString() text
+
+Everything else keeps a native Parquet type (uniqueidentifier becomes UUID, money becomes
+DECIMAL(19,4), varbinary and rowversion become BLOB). Two types lose detail: time(7) keeps
+microseconds, and datetimeoffset keeps the instant but not the original offset.
+
+When -Query is used, the query is sent to SQL Server as written and you are responsible for
+converting those types yourself.
+
+Needs the odbc_scanner extension: Install-DuckDbExtension -Name odbc_scanner. A remote
+destination also needs httpfs (or azure for az://) and a secret; see New-DuckDbS3Secret.
+
+| Parameter | Description |
+|---|---|
+| `-Database` | Database to read from. |
+| `-Table` | Table name, without the schema. |
+| `-Schema` | Schema of the table. Default 'dbo'. |
+| `-Query` | A T-SQL SELECT to export instead of a whole table, for example to filter rows or pick columns. |
+| `-Destination` | The Parquet file to write: a local path, a UNC path, or a URL such as 's3://bucket/folder/file.parquet'. |
+| `-CompressionLevel` | zstd compression level, 1 to 22. Default 1, which is the fastest and already compresses well. |
+| `-RowGroupSize` | Rows per Parquet row group. Default: DuckDB's own default (122,880). |
+| `-Parallel` | Read the table as this many key ranges at once and write one part file per range. Default 1 (a single file). With a value above 1, -Destination must be a folder; read the result with '&lt;folder&gt;/*.parquet'. The table needs a clustered index, primary key or unique index whose first column is an integer, string, date or uniqueidentifier. Not available with -Query. |
+| `-Force` | Overwrite a local file that already exists. Remote files are always overwritten. |
+| `-SqlInstance` | SQL Server instance to connect to, written as you would for sqlcmd: 'localhost' (default), 'SQL01', 'SQL01\REPORTING' or 'tcp:sql01.corp,1433'. |
+| `-SqlCredential` | A SQL Server login to connect with (SQL authentication). Omit it to use Windows authentication as the current user. |
+| `-TrustServerCertificate` | Accept the server's TLS certificate without validating it. Needed when SQL Server uses its self-generated certificate, which is the default for a new instance. |
+| `-InstallPath` | DuckDB install folder; the extension and secrets folders default to subfolders of it. Default 'C:\duckdb'. |
+| `-ExtensionDirectory` | Where the DuckDB extensions are installed. Default '&lt;InstallPath&gt;\extensions'. |
+| `-SecretDirectory` | Where DuckDB looks for persistent secrets when the destination is remote. Default '&lt;InstallPath&gt;\secrets'. |
+| `-MemoryLimit` | DuckDB memory_limit for this export, for example '4GB'. Default: DuckDB's own default. |
+| `-Threads` | DuckDB thread count for this export. Default: DuckDB's own default. |
+| `-DriverName` | Name the DuckDB driver is registered under in ODBC. Default 'DuckDB Driver'. |
+
+**Returns:** An object with Database, Schema, Table, Rows, Bytes, Seconds, File, Streams and Columns (how each column was stored; empty with -Query).
+
+**Notes:** Elevation is not needed. The connecting login needs SELECT on the table and VIEW DEFINITION to read its column list.
+
+Export one table to a local file.
+
+```powershell
+Export-DuckDbSqlTable -Database AdventureWorks2022 -Schema Sales -Table SalesOrderDetail -Destination D:\export\SalesOrderDetail.parquet -TrustServerCertificate
+```
+
+```
+Database : AdventureWorks2022
+Schema   : Sales
+Table    : SalesOrderDetail
+Rows     : 121317
+Bytes    : 2934375
+Seconds  : 0.22
+File     : D:/export/SalesOrderDetail.parquet
+```
+
+Export straight to S3, using the secret stored with New-DuckDbS3Secret. The geography column SpatialLocation is written as EWKT text.
+
+```powershell
+Export-DuckDbSqlTable -Database AdventureWorks2022 -Schema Person -Table Address -Destination s3://corp-backups/aw/Person.Address.parquet -TrustServerCertificate
+```
+
+Export the result of a query to a file share.
+
+```powershell
+Export-DuckDbSqlTable -Database AdventureWorks2022 -Query "SELECT SalesOrderID, OrderDate, TotalDue FROM Sales.SalesOrderHeader WHERE YEAR(OrderDate) = 2014" -Destination \\fileserver\exports\orders-2014.parquet -TrustServerCertificate
+```
+
+Export a large table as eight parallel ranges into a folder of part files. Read it back with read_parquet('D:/export/FactResellerSales/*.parquet').
+
+```powershell
+Export-DuckDbSqlTable -Database AdventureWorksDW2016_EXT -Table FactResellerSalesXL_PageCompressed -Destination D:\export\FactResellerSales -Parallel 8 -TrustServerCertificate
+```
+
+Read the exported file back with DuckDB to check it.
+
+```powershell
+Invoke-DuckDbQuery "SELECT COUNT(*) AS n, MIN(ModifiedDate) AS first, MAX(ModifiedDate) AS last FROM read_parquet('D:/export/SalesOrderDetail.parquet')"
+```
+
+---
+
+### `Get-DuckDbExport`
+
+Reads the manifest of an export made by Export-DuckDbSqlDatabase.
+
+Returns what the export contains: when it was taken, whether it is a consistent point in
+time, and for each table its file, row count, size and columns with their original SQL
+Server types. Works for local, UNC and remote exports. Changes nothing.
+
+| Parameter | Description |
+|---|---|
+| `-Path` | The export folder (the one that holds _manifest.json), or the manifest file itself. This is the Path value returned by Export-DuckDbSqlDatabase. |
+| `-InstallPath` | DuckDB install folder; the extension and secrets folders default to subfolders of it. Default 'C:\duckdb'. |
+| `-ExtensionDirectory` | Where the DuckDB extensions are installed. Default '&lt;InstallPath&gt;\extensions'. |
+| `-SecretDirectory` | Where DuckDB looks for persistent secrets when the path is remote. Default '&lt;InstallPath&gt;\secrets'. |
+| `-DriverName` | Name the DuckDB driver is registered under in ODBC. Default 'DuckDB Driver'. |
+
+**Returns:** An object with Database, Server, Label, PointInTimeUtc, Consistency, Tables, Rows, Bytes, Path, MetadataFile (the T-SQL definitions, when present), Details (one object per table, including Columns) and Failed.
+
+Summarise an export.
+
+```powershell
+Get-DuckDbExport -Path D:\exports\AdventureWorks2022\20261217T044223Z
+```
+
+```
+Database       : AdventureWorks2022
+Server         : localhost
+Label          : 20261217T044223Z
+PointInTimeUtc : 12/17/2026 4:42:23 AM
+Consistency    : database_snapshot
+Tables         : 71
+Rows           : 760837
+Bytes          : 14853770
+Path           : D:/exports/AdventureWorks2022/20261217T044223Z
+```
+
+List the tables of an export held in S3, largest first.
+
+```powershell
+(Get-DuckDbExport -Path s3://corp-backups/sql/Sales/nightly-2026-12-17).Details | Sort-Object Bytes -Descending | Format-Table Schema, Table, Rows, Bytes
+```
+
+Show each column of one table with its original SQL Server type and how it was stored.
+
+```powershell
+((Get-DuckDbExport -Path D:\exports\AdventureWorks2022\20261217T044223Z).Details | Where-Object Table -eq 'Address').Columns | Format-Table name, sql_type, stored_as
+```
+
+---
+
+### `Test-DuckDbExport`
+
+Verifies that every Parquet file of an export is readable and holds the rows the manifest says.
+
+For each table in the manifest, opens the Parquet file's metadata and compares its row
+count and column names with the manifest. Use it after an export, after copying an export
+somewhere else, or on a schedule to confirm that old exports can still be read.
+
+Only the Parquet footers are read, so this is fast even for large or remote exports. It
+does not compare against the live database, which will have changed since the export.
+
+Status is 'Passed' or 'Failed'. Changes nothing.
+
+| Parameter | Description |
+|---|---|
+| `-Path` | The export folder (the one that holds _manifest.json), or the manifest file itself. |
+| `-InstallPath` | DuckDB install folder; the extension and secrets folders default to subfolders of it. Default 'C:\duckdb'. |
+| `-ExtensionDirectory` | Where the DuckDB extensions are installed. Default '&lt;InstallPath&gt;\extensions'. |
+| `-SecretDirectory` | Where DuckDB looks for persistent secrets when the path is remote. Default '&lt;InstallPath&gt;\secrets'. |
+| `-DriverName` | Name the DuckDB driver is registered under in ODBC. Default 'DuckDB Driver'. |
+
+**Returns:** One object per table with Schema, Table, File, ExpectedRows, ActualRows, Status and Detail.
+
+Verify an export and summarise the result.
+
+```powershell
+Test-DuckDbExport -Path D:\exports\AdventureWorks2022\20261217T044223Z | Group-Object Status -NoElement
+```
+
+```
+Count Name
+----- ----
+   71 Passed
+```
+
+List only the tables that fail verification in a remote export. No output means every file passed.
+
+```powershell
+Test-DuckDbExport -Path s3://corp-backups/sql/Sales/nightly-2026-12-17 | Where-Object Status -eq 'Failed'
+```
+
+Fail a scheduled job when the export it just made (in $export) does not verify.
+
+```powershell
+if (Test-DuckDbExport -Path $export.Path | Where-Object Status -eq 'Failed') { throw 'Export verification failed' }
 ```
 
 ## Development
