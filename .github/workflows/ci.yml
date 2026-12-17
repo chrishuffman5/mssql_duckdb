@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install test tools
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5 -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -Force
+
+      - name: Lint
+        shell: pwsh
+        run: |
+          $issues = Invoke-ScriptAnalyzer -Path MssqlDuckDb -Recurse -Settings PSScriptAnalyzerSettings.psd1
+          $issues | Format-Table RuleName, ScriptName, Line, Message -AutoSize -Wrap
+          if ($issues) { throw "$($issues.Count) PSScriptAnalyzer issue(s)." }
+
+      # Hosted runners are elevated, so the driver can be installed and the direct-query tests run.
+      - name: Install DuckDB ODBC driver
+        shell: pwsh
+        run: |
+          Import-Module ./MssqlDuckDb/MssqlDuckDb.psd1
+          Install-DuckDbOdbcDriver
+
+      - name: Unit tests (PowerShell 7)
+        shell: pwsh
+        run: Invoke-Pester -Path tests -CI
+
+      - name: Unit tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: Invoke-Pester -Path tests -CI
