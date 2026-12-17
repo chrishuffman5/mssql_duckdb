@@ -33,7 +33,7 @@ $dbConn = New-Object System.Data.Odbc.OdbcConnection("Driver={DuckDB Driver};Dat
 $dbConn.Open()
 $dbCmd = $dbConn.CreateCommand()
 $dbCmd.CommandText = "SELECT version()"
-$duckdbVersion = $dbCmd.ExecuteScalar()   # e.g. "v1.4.4"
+$duckdbVersion = $dbCmd.ExecuteScalar()   # e.g. "v2.0.1"
 $dbConn.Close()
 Write-Host "DuckDB engine version: $duckdbVersion"
 
