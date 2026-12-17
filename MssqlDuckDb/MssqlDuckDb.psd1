@@ -1,6 +1,6 @@
 @{
     RootModule           = 'MssqlDuckDb.psm1'
-    ModuleVersion        = '0.1.0'
+    ModuleVersion        = '0.2.0'
     GUID                 = '6f0f3c52-7f0e-4d0b-9a58-2b1d5c0e7a41'
     Author               = 'chrishuffman5'
     Copyright            = '(c) chrishuffman5. MIT License.'
