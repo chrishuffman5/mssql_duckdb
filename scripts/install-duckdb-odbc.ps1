@@ -2,6 +2,12 @@
 # Downloads and registers the DuckDB ODBC driver for Windows.
 # Must be run as Administrator.
 
+param(
+    # duckdb/duckdb-odbc release tag. ODBC tags are the DuckDB engine version plus a
+    # driver patch number, e.g. "v2.0.1.0" ships DuckDB v2.0.1. Use "latest" for the newest.
+    [string]$Version = "v2.0.1.0"
+)
+
 $ErrorActionPreference = 'Stop'
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -9,10 +15,15 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 }
 
 $installDir = "C:\duckdb"
-$zipUrl     = "https://github.com/duckdb/duckdb-odbc/releases/latest/download/duckdb_odbc-windows-amd64.zip"
+$zipName    = "duckdb_odbc-windows-amd64.zip"
+$zipUrl     = if ($Version -eq 'latest') {
+    "https://github.com/duckdb/duckdb-odbc/releases/latest/download/$zipName"
+} else {
+    "https://github.com/duckdb/duckdb-odbc/releases/download/$Version/$zipName"
+}
 $zipPath    = "$env:TEMP\duckdb_odbc.zip"
 
-Write-Host "Downloading DuckDB ODBC driver..."
+Write-Host "Downloading DuckDB ODBC driver ($Version)..."
 Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
 
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null

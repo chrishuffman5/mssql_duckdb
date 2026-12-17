@@ -34,6 +34,15 @@ Downloads the DuckDB ODBC driver from GitHub, extracts it to `C:\duckdb\`, and r
 powershell.exe -ExecutionPolicy Bypass -File scripts\install-duckdb-odbc.ps1
 ```
 
+The script pins the driver to `v2.0.1.0` (DuckDB v2.0.1). Pass `-Version <tag>` for another `duckdb/duckdb-odbc` release, or `-Version latest` for the newest.
+
+**Upgrading from DuckDB 1.x:**
+
+- Stop the SQL Server service before re-running this script — it holds `duckdb_odbc.dll` open in-process, so the file cannot be overwritten while it runs.
+- Extensions are stored per engine version, so re-run Steps 2 and 4 (`configure-duckdb-http.ps1`, `setup-sqlserver-extensions.ps1`) to install `httpfs` for v2.0.1 — and `configure-duckdb.ps1` if you use S3.
+- An existing `C:\duckdb\s3.duckdb` created by 1.x still opens and keeps its old storage version. A database file *created* by 2.x cannot be read by 1.x drivers.
+- DuckDB 2.0 errors on integer division/modulo by zero (previously `NULL`) and no longer honours S3 settings passed as URL query parameters — relevant only to your own `OPENQUERY` SQL, not to these scripts.
+
 **Verify:**
 ```powershell
 Get-OdbcDriver -Name "DuckDB Driver"
@@ -196,5 +205,5 @@ WHERE d.name = 'master';
 |---|---|
 | OS | Windows 11 Pro |
 | SQL Server | 2025 (`localhost`) |
-| DuckDB ODBC | v1.4.4 (`duckdb/duckdb-odbc`) |
+| DuckDB ODBC | v2.0.1.0 — DuckDB v2.0.1 (`duckdb/duckdb-odbc`) |
 | ODBC Driver for SQL Server | 18 |
