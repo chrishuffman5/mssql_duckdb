@@ -12,7 +12,7 @@ BeforeAll {
 
 Describe 'Module manifest' {
     It 'exports exactly the functions defined in Public' {
-        $defined = Get-ChildItem (Join-Path $PSScriptRoot '..\MssqlDuckDb\Public\*.ps1') |
+        $defined = Get-ChildItem (Join-Path $PSScriptRoot '..\MssqlDuckDb\Public\*.ps1'), (Join-Path $PSScriptRoot '..\MssqlDuckDb\Export\Public\*.ps1') |
             Select-String -Pattern '^function ([A-Za-z]+-[A-Za-z0-9]+)' |
             ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object
         $exported = (Get-Command -Module MssqlDuckDb).Name | Sort-Object
@@ -29,7 +29,7 @@ Describe 'Module manifest' {
 }
 
 Describe 'Get-Help for <_>' -ForEach (
-    Get-ChildItem (Join-Path $PSScriptRoot '..\MssqlDuckDb\Public\*.ps1') |
+    Get-ChildItem (Join-Path $PSScriptRoot '..\MssqlDuckDb\Public\*.ps1'), (Join-Path $PSScriptRoot '..\MssqlDuckDb\Export\Public\*.ps1') |
         Select-String -Pattern '^function ([A-Za-z]+-[A-Za-z0-9]+)' |
         ForEach-Object { $_.Matches[0].Groups[1].Value }
 ) {
@@ -183,6 +183,87 @@ Describe 'Parameter validation' {
     It 'refuses to install without elevation' -Skip:(InModuleScope MssqlDuckDb { Test-IsAdministrator }) {
         { Install-DuckDbOdbcDriver } | Should -Throw '*elevated*'
         { Register-DuckDbDsn }       | Should -Throw '*elevated*'
+    }
+}
+
+Describe 'Export helpers' {
+    It 'recognises remote paths' {
+        InModuleScope MssqlDuckDb.Export {
+            Test-RemotePath 's3://bucket/x'        | Should -BeTrue
+            Test-RemotePath 'https://host/x'       | Should -BeTrue
+            Test-RemotePath 'C:\exports'           | Should -BeFalse
+            Test-RemotePath '\\server\share\x'    | Should -BeFalse
+        }
+    }
+
+    It 'joins paths with forward slashes for local, UNC and remote roots' {
+        InModuleScope MssqlDuckDb.Export {
+            Join-ExportPath -Root 'D:\exports\' -Child 'Db', 'L1'       | Should -Be 'D:/exports/Db/L1'
+            Join-ExportPath -Root '\\fs\share' -Child 'Db', 'a.parquet' | Should -Be '//fs/share/Db/a.parquet'
+            Join-ExportPath -Root 's3://b/p/' -Child 'Db', 'L1'         | Should -Be 's3://b/p/Db/L1'
+        }
+    }
+
+    It 'builds safe file names' {
+        InModuleScope MssqlDuckDb.Export {
+            ConvertTo-ExportFileName -Schema 'Sales' -Table 'SalesOrderHeader' | Should -Be 'Sales.SalesOrderHeader.parquet'
+            ConvertTo-ExportFileName -Schema 'my schema' -Table 'a/b:c'        | Should -Be 'my_schema.a_b_c.parquet'
+        }
+    }
+
+    It 'quotes T-SQL identifiers' {
+        InModuleScope MssqlDuckDb.Export {
+            ConvertTo-SqlIdentifier 'Order Details' | Should -Be '[Order Details]'
+            ConvertTo-SqlIdentifier 'a]b'           | Should -Be '[a]]b]'
+        }
+    }
+
+    It 'formats SQL type names' {
+        InModuleScope MssqlDuckDb.Export {
+            Format-SqlTypeName ([pscustomobject]@{ base_type = 'nvarchar'; max_length = 100; precision = 0; scale = 0 })  | Should -Be 'nvarchar(50)'
+            Format-SqlTypeName ([pscustomobject]@{ base_type = 'varchar'; max_length = -1; precision = 0; scale = 0 })    | Should -Be 'varchar(max)'
+            Format-SqlTypeName ([pscustomobject]@{ base_type = 'decimal'; max_length = 9; precision = 19; scale = 4 })    | Should -Be 'decimal(19,4)'
+            Format-SqlTypeName ([pscustomobject]@{ base_type = 'datetime2'; max_length = 8; precision = 27; scale = 7 })  | Should -Be 'datetime2(7)'
+            Format-SqlTypeName ([pscustomobject]@{ base_type = 'int'; max_length = 4; precision = 10; scale = 0 })        | Should -Be 'int'
+        }
+    }
+
+    It 'converts types the reader cannot fetch, and passes the rest through' {
+        InModuleScope MssqlDuckDb.Export {
+            $col = { param($name, $type, $clr = $false, $scale = 0) [pscustomobject]@{ name = $name; base_type = $type; is_assembly_type = $clr; scale = $scale } }
+            (Get-ExportColumnExpression (& $col 'Id' 'int')).Sql                    | Should -Be '[Id]'
+            (Get-ExportColumnExpression (& $col 'Node' 'hierarchyid' $true)).Sql    | Should -Be 'CAST([Node] AS nvarchar(4000)) AS [Node]'
+            (Get-ExportColumnExpression (& $col 'Doc' 'xml')).Sql                   | Should -Be 'CAST([Doc] AS nvarchar(max)) AS [Doc]'
+            (Get-ExportColumnExpression (& $col 'Loc' 'geography' $true)).Sql       | Should -Match 'STSrid.*AsTextZM\(\)'
+            (Get-ExportColumnExpression (& $col 'Custom' 'MyClrType' $true)).Sql    | Should -Be '[Custom].ToString() AS [Custom]'
+            (Get-ExportColumnExpression (& $col 'T' 'time' $false 7)).As            | Should -Match 'microseconds'
+        }
+    }
+
+    It 'builds the source query and column manifest' {
+        InModuleScope MssqlDuckDb.Export {
+            $cols = @(
+                [pscustomobject]@{ name = 'Id'; declared_type = 'int'; base_type = 'int'; max_length = 4; precision = 10; scale = 0; is_nullable = $false; is_identity = $true; is_computed = $false; is_assembly_type = $false; is_primary_key = 1 }
+                [pscustomobject]@{ name = 'Name'; declared_type = 'Name'; base_type = 'nvarchar'; max_length = 100; precision = 0; scale = 0; is_nullable = $true; is_identity = $false; is_computed = $false; is_assembly_type = $false; is_primary_key = 0 }
+                [pscustomobject]@{ name = 'At'; declared_type = 'datetime2'; base_type = 'datetime2'; max_length = 8; precision = 27; scale = 7; is_nullable = $true; is_identity = $false; is_computed = $false; is_assembly_type = $false; is_primary_key = 0 }
+            )
+            $q = New-ExportSourceQuery -Schema 'Sales' -Table 'Order Details' -Column $cols
+            $q.Sql | Should -Be 'SELECT [Id], [Name], [At] FROM [Sales].[Order Details]'
+            $q.NanosecondTimes | Should -BeTrue
+            $q.Columns[0].primary_key | Should -BeTrue
+            $q.Columns[1].sql_type | Should -Be 'nvarchar(50)'
+            $q.Columns[1].alias_type | Should -Be 'Name'
+        }
+    }
+
+    It 'requires a folder destination and -Table for a parallel table export' {
+        { Export-DuckDbSqlTable -Database x -Table t -Destination (Join-Path $TestDrive 't.parquet') -Parallel 4 } | Should -Throw '*must be a folder*'
+        { Export-DuckDbSqlTable -Database x -Query 'SELECT 1 AS a' -Destination (Join-Path $TestDrive 'q') -Parallel 4 } | Should -Throw '*only be used with -Table*'
+    }
+
+    It 'rejects a compression level outside 1 to 22 and a label with path characters' {
+        { Export-DuckDbSqlTable -Database x -Table t -Destination C:\nope\t.parquet -CompressionLevel 23 } | Should -Throw
+        { Export-DuckDbSqlDatabase -Database x -Destination C:\nope -Label '..\up' } | Should -Throw
     }
 }
 
